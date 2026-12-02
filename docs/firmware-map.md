@@ -3579,6 +3579,24 @@ does not cover:
 (`0x2024A3` = 0), in the second the saved copy says "single" (`0x2024A0` =
 0).
 
+**Fix `pm51-msg-retry`** (for the first case): the four send calls of the
+forwarder (types 6/7 `0x5167`/`0x519F` via `0x5257`; types 8/9
+`0x51D8`/`0x5205` via `0x526B`) go to stubs at `0xA400` (bank 0). On a
+time-out (r7 = 0) while the PM51 is awake (`0x5E6A` = 0) and fewer than 3
+retries for that type (XDATA `0x7F20` + type − 6), the stub returns past the
+stock flag clear, so the message is sent again on the next pass; otherwise
+the stock clear runs and the counter is reset. Simulated (all four types:
+written, kept, limit, not awake, uninitialised counter). Hardware test
+pending (owner: on one of two monitors with the fault).
+
+**Firmware version on the OSD:** the Information line "Firmware version" is
+rendered by `0x25D4F8` and the function at `0x25D66E` from a 10-byte copy of
+the ASCII string `D03.V108T` (`0x33B62E`) through the proportional renderer
+`0x25CFF6` (A–Z, a–z, 0–9, `.` `:` `-` `+` and a few more). `0x26DEC2` also
+reads that string (digits and the build date `0x33B625` → numbers at
+`0x47EB40` + …), and `0x26C404` a second copy at `0x3CB2B5`.
+`osd-build-mark` redirects only the two OSD functions to `0x201FC0`.
+
 ## 59. Automatic scan timing, cable detection, the link-event pause (2026-10-10)
 
 **Cable detection `sub_23EDA4(port)`** (1 = cable present): for ports with
