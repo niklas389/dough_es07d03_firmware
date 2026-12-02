@@ -3553,6 +3553,32 @@ paired). The real handler runs cleanly in the emulator (pair report →
 Hardware test pending. If the fault recurs with this patch,
 `widthdump.sh` shows the report copy and the replay count.
 
+**Recurrence with `pair-replay` (owner, 2026-12-02):** almost every wake of
+the laptop (USB4 → Lenovo dock → monitor, 4K 144 Hz) from the monitor's deep
+standby. No log yet. Two ways the report can be missing that `pair-replay`
+does not cover:
+- **The PM51 drops it.** Front-end messages reach the scaler only through
+  the PM51: `0x5ED5` stores type 8 at `0x6329`–`0x632C` and sets `0x6331`
+  bit 0; the forwarder `0x506E` (PM51 main loop, `0x9668`, every pass, in
+  every power state) sends it with `0x71C6` (`0x51C7`–`0x51DD`). `0x71C6`
+  waits while the scaler has not yet taken the previous message (`0x1033F1`
+  ≠ 0) for at most 5000 ticks of `0x5E59` (`0x4F2C`; 5 s if the tick is
+  1 ms, not verified), then returns 0 without writing. The caller clears the
+  type-8 flag whatever the result (`0x51DB`), so on a time-out the report is
+  lost. The PM51 loop is blocked for that time. Types 6, 7 and 9 are handled
+  the same way. On the scaler side only `sub_238EB4` (`0x238F22`) and
+  `sub_238F40` (`0x238F49`) touch `0x1033F1`; no start-up code clears it.
+  Whether the scaler takes longer than the time-out to collect its first
+  message after a wake is not measured.
+- **The report says "single".** Byte 0 = 1 needs more than one routed input
+  or stream class 7 at the time the report is built; it is sent only on a
+  routing change (§54). If the routing is set before the 4K 144 Hz stream is
+  up, a "single" report is the last one. Front-end side not checkable with
+  the Beta03 package (no `010F`; V108's is needed).
+`pair-replay` covers neither: in the first case nothing is saved
+(`0x2024A3` = 0), in the second the saved copy says "single" (`0x2024A0` =
+0).
+
 ## 59. Automatic scan timing, cable detection, the link-event pause (2026-10-10)
 
 **Cable detection `sub_23EDA4(port)`** (1 = cable present): for ports with
