@@ -7,7 +7,8 @@ ES07D03_Beta03_rev1169-E771_USB_update.bin (flashed at SPI 0x400000).
 
   es07fw.py info    PKG                 print layout and check all checksums
   es07fw.py unpack  PKG OUTDIR          extract runtime image and components
-  es07fw.py patch   PKG OUT NAME...     apply patches from patches/*.json, repack
+  es07fw.py patch   PKG OUT [--no-mark] NAME...
+                                        apply patches from patches/*.json, repack
   es07fw.py list                        list available patches
   es07fw.py diff    PKG OUT             show runtime-image and PM51 differences
 
@@ -21,9 +22,20 @@ patches/*.json are runtime addresses, or PM51 code addresses for patches with
 Repacking keeps every package offset unchanged. The new deflate stream is
 written at 0x33880 and zero-padded up to the original stream end. The size
 trailer, header CRC and package CRC are then recomputed.
+
+Build mark: patch adds osd-build-mark to every build (unless --no-mark), so
+the OSD "Firmware version" line shows "108T-" and a 4-digit build id instead
+of "D03.V108T". The id is the first 4 hex digits of a SHA-256 over the names
+and file contents of the selected patches (sorted), so the same patch set
+always gives the same id and any change to the set or to a patch gives
+another. OUT.txt lists the id, the patches, the git commit of this
+repository and the build time.
 """
+import datetime
 import glob
+import hashlib
 import json
+import subprocess
 import os
 import struct
 import sys
@@ -41,6 +53,8 @@ LOAD = 0x200000          # header +0x04
 PM51_OFF = 0x10080       # PM51 8051 code, executed from flash; code address 0 = this offset
 PM51_LEN = 0x10000
 REF_SHA256 = 'd9be1e1c7aad81813faa7490a200fe6cfb83d0f371169f4ff94b829ea64c5ce3'
+MARK_PATCH = 'osd-build-mark'
+MARK_PREFIX = '108T-'
 
 
 def crc32_msb(data, crc=0):
@@ -152,13 +166,17 @@ def is_pm51(p):
     return p.get('space') == 'pm51'
 
 
-def apply_patch(rt, p):
-    """Apply a runtime-image patch to rt, or a PM51 patch to the package bytes."""
+def apply_patch(rt, p, fill=None):
+    """Apply a runtime-image patch to rt, or a PM51 patch to the package bytes.
+
+    fill: {fill name: bytes} replaces the 'new' bytes of edits marked "fill"."""
     rt = bytearray(rt)
     base = -PM51_OFF if is_pm51(p) else LOAD
     for e in p['edits']:
         a = int(e['addr'], 16) - base
         old, new = bytes.fromhex(e['old']), bytes.fromhex(e['new'])
+        if 'fill' in e and fill and e['fill'] in fill:
+            new = fill[e['fill']].ljust(len(old), b'\0')
         if len(old) != len(new):
             raise ValueError('%s: old/new length differ' % p['name'])
         cur = bytes(rt[a:a + len(old)])
@@ -190,6 +208,10 @@ def cmd_info(pkg_path):
                              'FAIL: ' + '; '.join(errs)))
     applied = [n for n, q in load_patches().items() if patch_state(rt, q, bytes(p.d)) == 'applied']
     print('patches      ' + (', '.join(applied) if applied else 'none detected'))
+    if MARK_PATCH in applied:
+        e = [e for e in load_patches()[MARK_PATCH]['edits'] if 'fill' in e][0]
+        a = int(e['addr'], 16) - LOAD
+        print('build mark   %s' % rt[a:a + len(e['old']) // 2].split(b'\0')[0].decode(errors='replace'))
     return 0 if not errs else 1
 
 
@@ -202,6 +224,8 @@ def patch_state(rt, p, pkg=None):
         base = LOAD
     st = set()
     for e in p['edits']:
+        if 'fill' in e:
+            continue
         a = int(e['addr'], 16) - base
         cur = rt[a:a + len(bytes.fromhex(e['old']))]
         st.add('applied' if cur == bytes.fromhex(e['new']) else 'stock' if cur == bytes.fromhex(e['old']) else 'other')
@@ -224,7 +248,30 @@ def cmd_unpack(pkg_path, outdir):
         print('%-24s %8d bytes' % (n, len(b)))
 
 
+def build_id(allp, names):
+    h = hashlib.sha256()
+    for n in sorted(set(names) - {MARK_PATCH}):
+        h.update(n.encode() + b'\0')
+        h.update(open(os.path.join(PATCH_DIR, allp[n]['file']), 'rb').read())
+    return h.hexdigest()[:4].upper()
+
+
+def git_rev():
+    try:
+        rev = subprocess.run(['git', '-C', HERE, 'rev-parse', '--short=12', 'HEAD'],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(['git', '-C', HERE, 'status', '--porcelain', '--', PATCH_DIR, HERE],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return rev + (' (uncommitted changes in patches/ or tools/)' if dirty else '')
+    except (OSError, subprocess.CalledProcessError):
+        return 'unknown'
+
+
 def cmd_patch(pkg_path, out_path, names):
+    mark = '--no-mark' not in names
+    names = [n for n in names if n != '--no-mark']
+    if not names:
+        sys.exit(__doc__)
     raw = open(pkg_path, 'rb').read()
     p = Package(raw)
     errs = p.check()
@@ -232,6 +279,12 @@ def cmd_patch(pkg_path, out_path, names):
         sys.exit('input package fails checks: ' + '; '.join(errs))
     allp = load_patches()
     rt, _ = p.runtime()
+    if mark and MARK_PATCH not in names:
+        names = names + [MARK_PATCH]
+    if not mark:
+        names = [n for n in names if n != MARK_PATCH]
+    bid = build_id(allp, names)
+    text = MARK_PREFIX + bid
     for n in names:
         if n not in allp:
             sys.exit('unknown patch %r (see: es07fw.py list)' % n)
@@ -253,7 +306,7 @@ def cmd_patch(pkg_path, out_path, names):
         if is_pm51(allp[n]):
             p.d[:] = apply_patch(bytes(p.d), allp[n])
         else:
-            rt = apply_patch(rt, allp[n])
+            rt = apply_patch(rt, allp[n], {'build-mark': text.encode()})
         print('applied %s' % n)
     pm = bytes(p.d[PM51_OFF:PM51_OFF + PM51_LEN])
     zlen = p.rebuild(rt)
@@ -265,6 +318,16 @@ def cmd_patch(pkg_path, out_path, names):
         sys.exit('verification of rebuilt package failed: ' + '; '.join(errs))
     open(out_path, 'wb').write(p.d)
     print('wrote %s (deflate %#x bytes, main CRC %08x) - verified' % (out_path, zlen, q.main_crc))
+    with open(out_path + '.txt', 'w') as f:
+        f.write('build id     %s\n' % bid)
+        f.write('OSD mark     %s\n' % (text if mark else '(none, --no-mark)'))
+        f.write('built        %s\n' % datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))
+        f.write('git          %s\n' % git_rev())
+        f.write('base sha256  %s%s\n' % (hashlib.sha256(raw).hexdigest(),
+                                         ' (stock Beta03)' if hashlib.sha256(raw).hexdigest() == REF_SHA256 else ''))
+        f.write('main CRC     %08x\n' % q.main_crc)
+        f.write('patches      %s\n' % ' '.join(order))
+    print('build id %s%s; manifest %s.txt' % (bid, ', OSD shows ' + text if mark else '', out_path))
 
 
 def _diff(ra, rb, base, tag=''):
